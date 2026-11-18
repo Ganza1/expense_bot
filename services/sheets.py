@@ -8,6 +8,7 @@ from google.oauth2.service_account import Credentials
 
 EXPENSES_SHEET = "Expenses"
 STATES_SHEET = "States"
+SETTINGS_SHEET = "Settings"
 
 EXPENSE_HEADERS = [
     "Дата",
@@ -26,6 +27,7 @@ EXPENSE_HEADERS = [
 ]
 
 STATE_HEADERS = ["Chat ID", "State", "Data JSON", "Updated At"]
+SETTING_HEADERS = ["Key", "Value", "Updated At"]
 CHAT_ID_INDEX = EXPENSE_HEADERS.index("Chat ID")
 STATUS_INDEX = EXPENSE_HEADERS.index("Статус")
 
@@ -102,10 +104,38 @@ def get_states_sheet():
     return _worksheet(_spreadsheet(), STATES_SHEET, STATE_HEADERS)
 
 
+def get_settings_sheet():
+    return _worksheet(_spreadsheet(), SETTINGS_SHEET, SETTING_HEADERS)
+
+
 def ensure_sheets():
     spreadsheet = _spreadsheet()
     _worksheet(spreadsheet, EXPENSES_SHEET, EXPENSE_HEADERS, ensure_headers=True)
     _worksheet(spreadsheet, STATES_SHEET, STATE_HEADERS, ensure_headers=True)
+    _worksheet(spreadsheet, SETTINGS_SHEET, SETTING_HEADERS, ensure_headers=True)
+
+
+def get_setting(key, default=""):
+    key = str(key).strip()
+    rows = get_settings_sheet().get_all_values()
+    for row in rows[1:]:
+        if row and str(row[0]).strip() == key:
+            return str(row[1]).strip() if len(row) > 1 else ""
+    return default
+
+
+def set_setting(key, value):
+    worksheet = get_settings_sheet()
+    key = str(key).strip()
+    value = str(value).strip()
+    rows = worksheet.get_all_values()
+    values = [key, value, datetime.utcnow().isoformat(timespec="seconds")]
+    for index, row in enumerate(rows[1:], start=2):
+        if row and str(row[0]).strip() == key:
+            worksheet.update(f"A{index}:C{index}", [values])
+            break
+    else:
+        worksheet.append_row(values, value_input_option="USER_ENTERED")
 
 
 def append_expense(expense):

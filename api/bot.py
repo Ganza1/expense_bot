@@ -53,6 +53,9 @@ from states.constants import (
 )
 
 
+APPROVAL_GROUP_SETTING = "approval_group_chat_id"
+
+
 def env_timezone():
     return os.environ.get("TIMEZONE", "Europe/Moscow")
 
@@ -74,6 +77,16 @@ def admin_chat_ids():
 
 def is_admin_chat(chat_id):
     return str(chat_id) in admin_chat_ids()
+
+
+def approval_group_chat_id():
+    configured = str(os.environ.get("APPROVAL_CHAT_ID") or "").strip()
+    return configured or str(sheets.get_setting(APPROVAL_GROUP_SETTING, "")).strip()
+
+
+def is_approval_group(chat_id):
+    configured = approval_group_chat_id()
+    return bool(configured and str(chat_id) == configured)
 
 
 def report_chat_id(chat_id):
@@ -98,6 +111,19 @@ def telegram_owner_value(chat_id, telegram_user=None):
     if username:
         return f"@{username} ({chat_id})"
     return str(chat_id)
+
+
+def telegram_user_label(telegram_user):
+    user = telegram_user or {}
+    username = str(user.get("username") or "").strip().lstrip("@")
+    if username:
+        return f"@{username}"
+    full_name = " ".join(
+        value.strip()
+        for value in (str(user.get("first_name") or ""), str(user.get("last_name") or ""))
+        if value.strip()
+    )
+    return full_name or str(user.get("id") or "участник группы")
 
 
 def parse_amount(text):
@@ -293,6 +319,7 @@ def send_help(chat_id, telegram):
                 "🗑️ /delete - удалить одну из последних 10 операций",
                 "🗑️ /delete_last - удалить последнюю запись",
                 "🕒 /time - текущее время Europe/Moscow",
+                "👥 /approval_here - назначить текущую группу для согласования (админ)",
                 "🆔 /id - показать chat_id",
             ]
         ),
@@ -352,24 +379,34 @@ def expense_notification_text(expense, row_number=None):
 
 def notify_admin_about_expense(telegram, expense, row_number=None, approval_row_number=None):
     text = expense_notification_text(expense, row_number=row_number)
+    approval_markup = None
+    approval_sent_to_group = False
     if approval_row_number:
-        text += "\n\n❓ Согласовать выплату?"
+        approval_markup = payment_approval_keyboard(approval_row_number, expense_approval_reference(expense))
+        group_chat_id = approval_group_chat_id()
+        if group_chat_id:
+            try:
+                telegram.send_message(
+                    group_chat_id,
+                    text + "\n\n❓ Согласовать выплату?",
+                    reply_markup=approval_markup,
+                )
+                approval_sent_to_group = True
+            except TelegramError as exc:
+                print(f"Approval group notification failed for {group_chat_id}: {exc}", flush=True)
+
     for admin_id in admin_chat_ids():
         try:
             telegram.send_message(
                 admin_id,
-                text,
-                reply_markup=(
-                    payment_approval_keyboard(approval_row_number, expense_approval_reference(expense))
-                    if approval_row_number
-                    else None
-                ),
+                text + ("\n\n📣 Запрос на согласование отправлен в группу." if approval_sent_to_group else ""),
+                reply_markup=approval_markup if approval_row_number and not approval_sent_to_group else None,
             )
         except TelegramError as exc:
             print(f"Admin notification failed for {admin_id}: {exc}", flush=True)
 
 
-def handle_command(chat_id, command, telegram, telegram_user=None):
+def handle_command(chat_id, command, telegram, telegram_user=None, chat_type=None):
     tz_name = env_timezone()
     if command == "/start":
         send_start(chat_id, telegram)
@@ -428,8 +465,17 @@ def handle_command(chat_id, command, telegram, telegram_user=None):
     elif command == "/time":
         now = reports.now_in_timezone(tz_name)
         telegram.send_message(chat_id, f"{now.strftime('%Y-%m-%d %H:%M:%S')} {tz_name}")
+    elif command == "/approval_here":
+        actor_chat_id = (telegram_user or {}).get("id")
+        if not is_admin_chat(actor_chat_id):
+            telegram.send_message(chat_id, "⛔ Назначить группу согласования может только администратор бота.")
+        elif chat_type not in ("group", "supergroup"):
+            telegram.send_message(chat_id, "ℹ️ Отправьте команду /approval_here внутри нужной группы.")
+        else:
+            sheets.set_setting(APPROVAL_GROUP_SETTING, chat_id)
+            telegram.send_message(chat_id, "✅ Эта группа назначена для согласования выплат.")
     elif command == "/id":
-        telegram.send_message(chat_id, f"🆔 Ваш chat_id: {chat_id}")
+        telegram.send_message(chat_id, f"🆔 Chat ID: {chat_id}")
     else:
         telegram.send_message(chat_id, "❓ Неизвестная команда. Нажмите /help.")
 
@@ -442,7 +488,14 @@ def handle_message(message, telegram):
     chat_id = message["chat"]["id"]
     text = text_from_message(message)
     if text.startswith("/"):
-        handle_command(chat_id, text.split()[0], telegram, telegram_user=message.get("from"))
+        command = text.split()[0].split("@", 1)[0].lower()
+        handle_command(
+            chat_id,
+            command,
+            telegram,
+            telegram_user=message.get("from"),
+            chat_type=message.get("chat", {}).get("type"),
+        )
         return
 
     menu_commands = {
@@ -814,8 +867,11 @@ def handle_callback(callback, telegram):
         return
 
     if data_value.startswith("payment_approve:") or data_value.startswith("payment_reject:"):
-        if not is_admin_chat(chat_id):
-            telegram.edit_message_text(chat_id, message_id, "⛔ Согласование доступно только администратору.")
+        actor = callback.get("from", {})
+        actor_chat_id = actor.get("id")
+        approval_in_group = is_approval_group(chat_id)
+        if not is_admin_chat(actor_chat_id) and not approval_in_group:
+            telegram.edit_message_text(chat_id, message_id, "⛔ Согласование доступно только в назначенной группе.")
             return
         approval_parts = data_value.split(":", 2)
         if len(approval_parts) != 3 or not approval_parts[1].isdigit():
@@ -841,7 +897,7 @@ def handle_callback(callback, telegram):
         status = "Согласован в оплату" if approved else "Отказ"
         ok, updated = sheets.update_expense_fields(
             int(row_number),
-            chat_id,
+            actor_chat_id,
             {"Статус": status},
             allow_any=True,
         )
@@ -849,16 +905,20 @@ def handle_callback(callback, telegram):
             telegram.edit_message_text(chat_id, message_id, "⚠️ Не удалось сохранить решение.")
             return
         decision = "👍 Выплата согласована в оплату" if approved else "❌ В выплате отказано"
-        telegram.edit_message_text(chat_id, message_id, decision + "\n" + operation_summary(updated))
+        telegram.edit_message_text(
+            chat_id,
+            message_id,
+            decision + f"\n👤 Решение: {telegram_user_label(actor)}\n" + operation_summary(updated),
+        )
         notify_admin_about_change(
             telegram,
-            decision + " одним из администраторов",
+            decision + (" участником группы" if approval_in_group else " одним из администраторов"),
             updated,
-            chat_id,
+            actor_chat_id,
             row_number=row_number,
-            exclude_chat_id=chat_id,
+            exclude_chat_id=actor_chat_id,
         )
-        notify_owner_about_status_change(telegram, updated, chat_id, row_number=row_number)
+        notify_owner_about_status_change(telegram, updated, actor_chat_id, row_number=row_number)
         return
 
     if data_value == "confirm:save" and state == STATE_CONFIRM:
@@ -883,7 +943,7 @@ def handle_callback(callback, telegram):
             row_number=row_number,
             approval_row_number=row_number if needs_approval else None,
         )
-        saved_text = "⏳ Запись сохранена и отправлена администратору на согласование." if needs_approval else "✅ Запись сохранена в лист Expenses."
+        saved_text = "⏳ Запись сохранена и отправлена на согласование." if needs_approval else "✅ Запись сохранена в лист Expenses."
         telegram.edit_message_text(chat_id, message_id, saved_text, reply_markup=saved_keyboard())
         return
 
