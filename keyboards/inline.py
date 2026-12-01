@@ -1,6 +1,14 @@
 from states.constants import CATEGORIES, CRYPTO_CURRENCIES, FIAT_CURRENCIES, STATUSES
 
 
+STATUS_EMOJI = {
+    "Оплачен": "✅",
+    "На рассмотрении": "⏳",
+    "Согласован в оплату": "👍",
+    "Отказ": "❌",
+}
+
+
 def button(text, callback_data):
     return {"text": text, "callback_data": callback_data}
 
@@ -68,20 +76,14 @@ def category_keyboard():
 
 
 def status_keyboard(prefix="status"):
-    emoji = {
-        "Оплачен": "✅",
-        "На рассмотрении": "⏳",
-        "Согласован в оплату": "👍",
-        "Отказ": "❌",
-    }
-    rows = [[button(f"{emoji.get(status, '')} {status}".strip(), f"{prefix}:{status}")] for status in STATUSES]
+    rows = [[button(f"{STATUS_EMOJI[status]} {status}", f"{prefix}:{status}")] for status in STATUSES]
     rows.append([button("❌ Отмена", "flow:cancel")])
     return inline_keyboard(rows)
 
 
-def status_records_keyboard(items):
+def status_records_keyboard(items, page, page_count):
     rows = []
-    for index, item in enumerate(items, start=1):
+    for item in items:
         record = item["record"]
         date_time = record.get("Дата и время", "")
         amount = record.get("Сумма", "")
@@ -89,11 +91,35 @@ def status_records_keyboard(items):
         description = record.get("Описание", "")
         status = record.get("Статус", "") or "без статуса"
         owner = record.get("Chat ID", "")
-        label = f"{index}. {date_time} | {amount} {currency} | {description} | {status} | {owner}"
+        label = f"{STATUS_EMOJI.get(status, '▫️')} {date_time} | {amount} {currency} | {description} | {owner}"
         if len(label) > 60:
             label = label[:57] + "..."
-        rows.append([button(label, f"status_row:{item['row_number']}")])
+        rows.append([button(label, f"status_row:{page}:{item['row_number']}:{item['reference']}")])
+    navigation = []
+    if page > 2:
+        navigation.append(button("⏮ 1", "status_page:1"))
+    if page > 1:
+        navigation.append(button("◀️ Назад", f"status_page:{page - 1}"))
+    if page < page_count:
+        navigation.append(button("Далее ▶️", f"status_page:{page + 1}"))
+    if page < page_count - 1:
+        navigation.append(button(f"{page_count} ⏭", f"status_page:{page_count}"))
+    if navigation:
+        rows.append(navigation)
     rows.append([button("❌ Отмена", "flow:cancel")])
+    return inline_keyboard(rows)
+
+
+def status_page_button(page):
+    return button(f"↩️ К странице {page}", f"status_page:{page}")
+
+
+def status_update_keyboard(page, row_number, reference):
+    rows = [
+        [button(f"{STATUS_EMOJI[status]} {status}", f"status_update:{page}:{row_number}:{reference}:{index}")]
+        for index, status in enumerate(STATUSES)
+    ]
+    rows.append([status_page_button(page)])
     return inline_keyboard(rows)
 
 

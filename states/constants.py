@@ -13,7 +13,6 @@ STATE_DELETE_PENDING = "delete_pending"
 STATE_EDIT_SELECT = "edit_select"
 STATE_EDIT_FIELD = "edit_field"
 STATE_EDIT_VALUE = "edit_value"
-STATE_STATUS_UPDATE = "status_update"
 STATE_UNDO_SAVED = "undo_saved"
 
 PAYMENT_CASH = "Наличные"

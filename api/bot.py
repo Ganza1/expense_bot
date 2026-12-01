@@ -17,13 +17,16 @@ from keyboards.inline import (
     delete_records_keyboard,
     edit_field_keyboard,
     edit_records_keyboard,
+    inline_keyboard,
     main_menu_keyboard,
     payment_approval_keyboard,
     payment_keyboard,
     report_keyboard,
     saved_keyboard,
+    status_page_button,
     status_records_keyboard,
     status_keyboard,
+    status_update_keyboard,
 )
 from services import reports, sheets
 from services.telegram import TelegramClient, TelegramError
@@ -48,12 +51,13 @@ from states.constants import (
     STATE_EDIT_VALUE,
     STATE_PAYMENT_TYPE,
     STATE_STATUS,
-    STATE_STATUS_UPDATE,
     STATE_UNDO_SAVED,
+    STATUSES,
 )
 
 
 APPROVAL_GROUP_SETTING = "approval_group_chat_id"
+STATUS_PAGE_SIZE = 10
 
 
 def env_timezone():
@@ -158,16 +162,78 @@ def start_status_update_flow(chat_id, telegram):
     if not is_admin_chat(chat_id):
         telegram.send_message(chat_id, "⛔ Согласовывать выплаты и менять их статус может только администратор.")
         return
-    items = sheets.recent_expense_rows(chat_id, limit=20, include_all=True)
-    if not items:
-        telegram.send_message(chat_id, "📭 Нет операций для изменения статуса.")
-        return
     sheets.clear_state(chat_id)
-    telegram.send_message(
-        chat_id,
-        "🔄 Выберите операцию для смены статуса по всей таблице:",
-        reply_markup=status_records_keyboard(items),
+    show_status_page(chat_id, telegram, 1)
+
+
+def status_record_reference(record):
+    snapshot = json.dumps(record, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(snapshot.encode("utf-8")).hexdigest()[:16]
+
+
+def show_status_page(chat_id, telegram, page, message_id=None):
+    items, page, page_count = sheets.expense_rows_page(page, STATUS_PAGE_SIZE)
+    if items:
+        for item in items:
+            item["reference"] = status_record_reference(item["record"])
+        text = f"🔄 Выберите операцию для смены статуса.\nСтраница {page} из {page_count}"
+        markup = status_records_keyboard(items, page, page_count)
+    else:
+        text = "📭 Нет операций для изменения статуса."
+        markup = None
+    if message_id is None:
+        telegram.send_message(chat_id, text, reply_markup=markup)
+    else:
+        telegram.edit_message_text(chat_id, message_id, text, reply_markup=markup)
+
+
+def handle_status_callback(chat_id, message_id, data, telegram):
+    page_match = re.fullmatch(r"status_page:([1-9][0-9]{0,8})", data)
+    if page_match:
+        show_status_page(chat_id, telegram, int(page_match[1]), message_id)
+        return
+
+    match = re.fullmatch(
+        r"status_(row|update):([1-9][0-9]{0,8}):([1-9][0-9]{0,8}):([a-f0-9]{16})(?::([0-9]{1,2}))?",
+        data,
     )
+    if not match or (match[1] == "update") != (match[5] is not None):
+        telegram.edit_message_text(chat_id, message_id, "⚠️ Меню устарело. Откройте /status заново.")
+        return
+
+    action, page_text, row_text, reference, status_index = match.groups()
+    page, row_number = int(page_text), int(row_text)
+    back_markup = inline_keyboard([[status_page_button(page)]])
+    record = sheets.get_expense_row(row_number) if row_number > 1 else None
+    stale_text = "⚠️ Запись изменилась или переместилась. Выберите её заново."
+    if not record or status_record_reference(record) != reference:
+        telegram.edit_message_text(chat_id, message_id, stale_text, reply_markup=back_markup)
+        return
+
+    if action == "row":
+        telegram.edit_message_text(
+            chat_id,
+            message_id,
+            "🔄 Выберите новый статус:\n" + operation_summary(record) + f"\n🆔 Chat ID: {record.get('Chat ID')}",
+            reply_markup=status_update_keyboard(page, row_number, reference),
+        )
+        return
+
+    index = int(status_index)
+    if index >= len(STATUSES):
+        telegram.edit_message_text(chat_id, message_id, "⚠️ Неизвестный статус.", reply_markup=back_markup)
+        return
+    status = STATUSES[index]
+    ok, updated = sheets.update_expense_fields(
+        row_number, chat_id, {"Статус": status}, allow_any=True, expected_record=record
+    )
+    if ok:
+        notify_admin_about_change(telegram, "🔄 Статус оплаты изменен", updated, chat_id, row_number=row_number)
+        notify_owner_about_status_change(telegram, updated, chat_id, row_number=row_number)
+        text = f"✅ Статус обновлен: {status}"
+    else:
+        text = stale_text
+    telegram.edit_message_text(chat_id, message_id, text, reply_markup=back_markup)
 
 
 def operation_summary(record):
@@ -314,7 +380,7 @@ def send_help(chat_id, telegram):
                 "🗓️ /week - отчет за последние 7 дней",
                 "📆 /month - отчет за текущий месяц",
                 "📜 /history - последние 20 операций",
-                "🔄 /status - изменить статус одной из последних 20 операций",
+                "🔄 /status - изменить статус любой операции (администратор, по 10 записей на странице)",
                 "✏️ /edit - изменить одну из последних 20 операций",
                 "🗑️ /delete - удалить одну из последних 10 операций",
                 "🗑️ /delete_last - удалить последнюю запись",
@@ -594,6 +660,13 @@ def handle_callback(callback, telegram):
     chat_id = message.get("chat", {}).get("id")
     message_id = message.get("message_id")
     data_value = callback.get("data", "")
+    if data_value.startswith(("status_page:", "status_row:", "status_update:")):
+        if not is_admin_chat(chat_id):
+            telegram.answer_callback_query(callback_id, "Менять статус может только администратор.", show_alert=True)
+            return
+        telegram.answer_callback_query(callback_id)
+        handle_status_callback(chat_id, message_id, data_value, telegram)
+        return
     telegram.answer_callback_query(callback_id)
 
     current = sheets.get_state(chat_id)
@@ -824,51 +897,6 @@ def handle_callback(callback, telegram):
             telegram.edit_message_text(chat_id, message_id, f"✅ Статус изменен: {status}\n" + operation_summary(updated))
         else:
             telegram.edit_message_text(chat_id, message_id, "⚠️ Не удалось изменить статус.")
-        return
-
-    if data_value.startswith("status_row:"):
-        if not is_admin_chat(chat_id):
-            sheets.clear_state(chat_id)
-            telegram.edit_message_text(chat_id, message_id, "⛔ Менять статус может только администратор.")
-            return
-        row_number = data_value.split(":", 1)[1]
-        record = sheets.get_expense_row(row_number)
-        if not record or (not is_admin_chat(chat_id) and not sheets.chat_id_matches(record.get("Chat ID", ""), chat_id)):
-            sheets.clear_state(chat_id)
-            telegram.edit_message_text(chat_id, message_id, "⚠️ Не удалось найти эту операцию.")
-            return
-        sheets.set_state(chat_id, STATE_STATUS_UPDATE, {"row_number": int(row_number)})
-        telegram.edit_message_text(
-            chat_id,
-            message_id,
-            "🔄 Выберите новый статус:\n"
-            f"{record.get('Дата и время')} | {record.get('Категория')} | "
-            f"{record.get('Сумма')} | {record.get('Описание')}\n"
-            f"🆔 Chat ID: {record.get('Chat ID')}",
-            reply_markup=status_keyboard(prefix="status_update"),
-        )
-        return
-
-    if data_value.startswith("status_update:") and state == STATE_STATUS_UPDATE:
-        if not is_admin_chat(chat_id):
-            sheets.clear_state(chat_id)
-            telegram.edit_message_text(chat_id, message_id, "⛔ Менять статус может только администратор.")
-            return
-        status = data_value.split(":", 1)[1]
-        row_number = data.get("row_number")
-        ok, updated = sheets.update_expense_fields(
-            int(row_number),
-            chat_id,
-            {"Статус": status},
-            allow_any=is_admin_chat(chat_id),
-        ) if row_number else (False, None)
-        sheets.clear_state(chat_id)
-        if ok:
-            notify_admin_about_change(telegram, "🔄 Статус оплаты изменен", updated, chat_id, row_number=row_number)
-            notify_owner_about_status_change(telegram, updated, chat_id, row_number=row_number)
-            telegram.edit_message_text(chat_id, message_id, f"✅ Статус обновлен: {status}")
-        else:
-            telegram.edit_message_text(chat_id, message_id, "⚠️ Не удалось обновить статус: операция не найдена.")
         return
 
     if data_value.startswith("payment_approve:") or data_value.startswith("payment_reject:"):

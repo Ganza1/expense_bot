@@ -217,6 +217,19 @@ def recent_expense_rows(chat_id, limit=10, include_all=False):
     return result
 
 
+def expense_rows_page(page, page_size):
+    rows = get_expenses_sheet().get_all_values()
+    row_numbers = [number for number in range(len(rows), 1, -1) if any(rows[number - 1])]
+    page_count = max(1, (len(row_numbers) + page_size - 1) // page_size)
+    page = max(1, min(page, page_count))
+    start = (page - 1) * page_size
+    items = [
+        {"row_number": number, "record": _record_from_row(rows[number - 1])}
+        for number in row_numbers[start:start + page_size]
+    ]
+    return items, page, page_count
+
+
 def delete_expense_row(row_number):
     get_expenses_sheet().delete_rows(row_number)
 
@@ -247,9 +260,11 @@ def _column_number(header):
         return None
 
 
-def update_expense_fields(row_number, chat_id, fields, allow_any=False):
+def update_expense_fields(row_number, chat_id, fields, allow_any=False, expected_record=None):
     current = get_expense_row(row_number)
     if not current:
+        return False, None
+    if expected_record is not None and not expense_matches(current, expected_record):
         return False, None
     if not allow_any and not chat_id_matches(current.get("Chat ID", ""), chat_id):
         return False, None
