@@ -220,14 +220,15 @@ def recent_expense_rows(chat_id, limit=10, include_all=False):
 def expense_rows_page(page, page_size):
     rows = get_expenses_sheet().get_all_values()
     row_numbers = [number for number in range(len(rows), 1, -1) if any(rows[number - 1])]
-    page_count = max(1, (len(row_numbers) + page_size - 1) // page_size)
+    record_count = len(row_numbers)
+    page_count = max(1, (record_count + page_size - 1) // page_size)
     page = max(1, min(page, page_count))
     start = (page - 1) * page_size
     items = [
         {"row_number": number, "record": _record_from_row(rows[number - 1])}
         for number in row_numbers[start:start + page_size]
     ]
-    return items, page, page_count
+    return items, page, page_count, record_count
 
 
 def delete_expense_row(row_number):

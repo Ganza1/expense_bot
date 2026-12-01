@@ -158,12 +158,15 @@ def start_add_flow(chat_id, telegram, telegram_user=None):
     telegram.send_message(chat_id, "💳 Выберите способ оплаты:", reply_markup=payment_keyboard())
 
 
-def start_status_update_flow(chat_id, telegram):
+def start_status_update_flow(chat_id, telegram, page_text=""):
     if not is_admin_chat(chat_id):
         telegram.send_message(chat_id, "⛔ Согласовывать выплаты и менять их статус может только администратор.")
         return
+    if page_text and not re.fullmatch(r"[1-9][0-9]{0,8}", page_text):
+        telegram.send_message(chat_id, "Введите номер страницы, например /status 3.")
+        return
     sheets.clear_state(chat_id)
-    show_status_page(chat_id, telegram, 1)
+    show_status_page(chat_id, telegram, int(page_text or "1"))
 
 
 def status_record_reference(record):
@@ -172,11 +175,11 @@ def status_record_reference(record):
 
 
 def show_status_page(chat_id, telegram, page, message_id=None):
-    items, page, page_count = sheets.expense_rows_page(page, STATUS_PAGE_SIZE)
+    items, page, page_count, record_count = sheets.expense_rows_page(page, STATUS_PAGE_SIZE)
     if items:
         for item in items:
             item["reference"] = status_record_reference(item["record"])
-        text = f"🔄 Выберите операцию для смены статуса.\nСтраница {page} из {page_count}"
+        text = f"🔄 Выберите операцию для смены статуса.\nВсего записей: {record_count}\nСтраница {page} из {page_count}"
         markup = status_records_keyboard(items, page, page_count)
     else:
         text = "📭 Нет операций для изменения статуса."
@@ -477,7 +480,7 @@ def notify_admin_about_expense(telegram, expense, row_number=None, approval_row_
     return approval_delivery
 
 
-def handle_command(chat_id, command, telegram, telegram_user=None, chat_type=None):
+def handle_command(chat_id, command, telegram, telegram_user=None, chat_type=None, argument=""):
     tz_name = env_timezone()
     if command == "/start":
         send_start(chat_id, telegram)
@@ -517,7 +520,7 @@ def handle_command(chat_id, command, telegram, telegram_user=None, chat_type=Non
     elif command == "/history":
         telegram.send_message(chat_id, reports.history_text(sheets.all_expenses(), chat_id, include_all=is_admin_chat(chat_id)))
     elif command == "/status":
-        start_status_update_flow(chat_id, telegram)
+        start_status_update_flow(chat_id, telegram, page_text=argument)
     elif command == "/edit":
         start_edit_flow(chat_id, telegram)
     elif command == "/delete":
@@ -559,13 +562,15 @@ def handle_message(message, telegram):
     chat_id = message["chat"]["id"]
     text = text_from_message(message)
     if text.startswith("/"):
-        command = text.split()[0].split("@", 1)[0].lower()
+        command_and_argument = text.split(maxsplit=1)
+        command = command_and_argument[0].split("@", 1)[0].lower()
         handle_command(
             chat_id,
             command,
             telegram,
             telegram_user=message.get("from"),
             chat_type=message.get("chat", {}).get("type"),
+            argument=command_and_argument[1] if len(command_and_argument) == 2 else "",
         )
         return
 
