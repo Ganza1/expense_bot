@@ -380,7 +380,7 @@ def expense_notification_text(expense, row_number=None):
 def notify_admin_about_expense(telegram, expense, row_number=None, approval_row_number=None):
     text = expense_notification_text(expense, row_number=row_number)
     approval_markup = None
-    approval_sent_to_group = False
+    approval_delivery = None
     if approval_row_number:
         approval_markup = payment_approval_keyboard(approval_row_number, expense_approval_reference(expense))
         group_chat_id = approval_group_chat_id()
@@ -391,19 +391,24 @@ def notify_admin_about_expense(telegram, expense, row_number=None, approval_row_
                     text + "\n\n❓ Согласовать выплату?",
                     reply_markup=approval_markup,
                 )
-                approval_sent_to_group = True
+                approval_delivery = "group"
             except TelegramError as exc:
                 print(f"Approval group notification failed for {group_chat_id}: {exc}", flush=True)
 
+    if approval_delivery == "group":
+        text += "\n\n📣 Запрос на согласование отправлен в группу."
+        approval_markup = None
+    elif approval_markup:
+        text += "\n\n❓ Согласовать выплату?"
+
     for admin_id in admin_chat_ids():
         try:
-            telegram.send_message(
-                admin_id,
-                text + ("\n\n📣 Запрос на согласование отправлен в группу." if approval_sent_to_group else ""),
-                reply_markup=approval_markup if approval_row_number and not approval_sent_to_group else None,
-            )
+            telegram.send_message(admin_id, text, reply_markup=approval_markup)
+            if approval_markup:
+                approval_delivery = "admin"
         except TelegramError as exc:
             print(f"Admin notification failed for {admin_id}: {exc}", flush=True)
+    return approval_delivery
 
 
 def handle_command(chat_id, command, telegram, telegram_user=None, chat_type=None):
@@ -936,14 +941,21 @@ def handle_callback(callback, telegram):
             sheets.set_state(chat_id, STATE_UNDO_SAVED, {"row_number": row_number, "expense": expense})
         else:
             sheets.clear_state(chat_id)
-        needs_approval = bool(row_number and not is_admin_chat(chat_id))
-        notify_admin_about_expense(
+        needs_approval = expense.get("Статус") == "На рассмотрении"
+        approval_delivery = notify_admin_about_expense(
             telegram,
             expense,
             row_number=row_number,
             approval_row_number=row_number if needs_approval else None,
         )
-        saved_text = "⏳ Запись сохранена и отправлена на согласование." if needs_approval else "✅ Запись сохранена в лист Expenses."
+        if approval_delivery == "group":
+            saved_text = "⏳ Запись сохранена. Заявка отправлена в группу согласования."
+        elif approval_delivery == "admin":
+            saved_text = "⏳ Запись сохранена. Заявка отправлена администраторам в личные сообщения."
+        elif needs_approval:
+            saved_text = "⚠️ Запись сохранена, но отправить заявку на согласование не удалось."
+        else:
+            saved_text = "✅ Запись сохранена в лист Expenses."
         telegram.edit_message_text(chat_id, message_id, saved_text, reply_markup=saved_keyboard())
         return
 
