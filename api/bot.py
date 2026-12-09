@@ -158,15 +158,32 @@ def start_add_flow(chat_id, telegram, telegram_user=None):
     telegram.send_message(chat_id, "💳 Выберите способ оплаты:", reply_markup=payment_keyboard())
 
 
-def start_status_update_flow(chat_id, telegram, page_text=""):
-    if not is_admin_chat(chat_id):
-        telegram.send_message(chat_id, "⛔ Согласовывать выплаты и менять их статус может только администратор.")
+def start_status_update_flow(chat_id, telegram, page_text="", telegram_user=None, chat_type=None):
+    in_group = chat_type in ("group", "supergroup")
+    admin_id = (telegram_user or {}).get("id") if in_group else chat_id
+    if not is_admin_chat(admin_id):
+        if in_group:
+            text = "Согласуйте выплату кнопками «Да, согласовать» или «Нет, отказать» под заявкой в группе согласования."
+        else:
+            text = "⛔ Просматривать все записи и менять их статус через /status может только администратор."
+        telegram.send_message(chat_id, text)
         return
     if page_text and not re.fullmatch(r"[1-9][0-9]{0,8}", page_text):
         telegram.send_message(chat_id, "Введите номер страницы, например /status 3.")
         return
-    sheets.clear_state(chat_id)
-    show_status_page(chat_id, telegram, int(page_text or "1"))
+    page = int(page_text or "1")
+    if not in_group:
+        sheets.clear_state(chat_id)
+        show_status_page(chat_id, telegram, page)
+        return
+
+    try:
+        show_status_page(admin_id, telegram, page)
+    except TelegramError:
+        command = f"/status {page}" if page_text else "/status"
+        telegram.send_message(chat_id, f"Откройте личный чат с ботом, нажмите «Старт» и отправьте {command}.")
+    else:
+        telegram.send_message(chat_id, "📩 Список операций отправлен вам в личный чат с ботом.")
 
 
 def status_record_reference(record):
@@ -520,7 +537,7 @@ def handle_command(chat_id, command, telegram, telegram_user=None, chat_type=Non
     elif command == "/history":
         telegram.send_message(chat_id, reports.history_text(sheets.all_expenses(), chat_id, include_all=is_admin_chat(chat_id)))
     elif command == "/status":
-        start_status_update_flow(chat_id, telegram, page_text=argument)
+        start_status_update_flow(chat_id, telegram, argument, telegram_user=telegram_user, chat_type=chat_type)
     elif command == "/edit":
         start_edit_flow(chat_id, telegram)
     elif command == "/delete":
@@ -559,7 +576,8 @@ def show_report_menu(chat_id, telegram):
 
 
 def handle_message(message, telegram):
-    chat_id = message["chat"]["id"]
+    chat = message["chat"]
+    chat_id = chat["id"]
     text = text_from_message(message)
     if text.startswith("/"):
         command_and_argument = text.split(maxsplit=1)
@@ -569,7 +587,7 @@ def handle_message(message, telegram):
             command,
             telegram,
             telegram_user=message.get("from"),
-            chat_type=message.get("chat", {}).get("type"),
+            chat_type=chat.get("type"),
             argument=command_and_argument[1] if len(command_and_argument) == 2 else "",
         )
         return
@@ -587,8 +605,10 @@ def handle_message(message, telegram):
         show_report_menu(chat_id, telegram)
         return
     if text in menu_commands:
-        sheets.clear_state(chat_id)
-        handle_command(chat_id, menu_commands[text], telegram, telegram_user=message.get("from"))
+        command = menu_commands[text]
+        if command != "/status":
+            sheets.clear_state(chat_id)
+        handle_command(chat_id, command, telegram, telegram_user=message.get("from"), chat_type=chat.get("type"))
         return
 
     current = sheets.get_state(chat_id)
@@ -662,17 +682,22 @@ def handle_message(message, telegram):
 def handle_callback(callback, telegram):
     callback_id = callback["id"]
     message = callback.get("message", {})
-    chat_id = message.get("chat", {}).get("id")
+    chat = message.get("chat", {})
+    chat_id = chat.get("id")
     message_id = message.get("message_id")
     data_value = callback.get("data", "")
     if data_value.startswith(("status_page:", "status_row:", "status_update:")):
-        if not is_admin_chat(chat_id):
-            telegram.answer_callback_query(callback_id, "Менять статус может только администратор.", show_alert=True)
+        if chat.get("type") in ("group", "supergroup") or not is_admin_chat(chat_id):
+            telegram.answer_callback_query(callback_id, "Откройте /status в личном чате с ботом как администратор.", show_alert=True)
             return
         telegram.answer_callback_query(callback_id)
         handle_status_callback(chat_id, message_id, data_value, telegram)
         return
     telegram.answer_callback_query(callback_id)
+
+    if data_value == "cmd:status":
+        start_status_update_flow(chat_id, telegram, telegram_user=callback.get("from"), chat_type=chat.get("type"))
+        return
 
     current = sheets.get_state(chat_id)
     state = current["state"]
@@ -693,8 +718,6 @@ def handle_callback(callback, telegram):
             send_help(chat_id, telegram)
         elif command == "report":
             show_report_menu(chat_id, telegram)
-        elif command == "status":
-            start_status_update_flow(chat_id, telegram)
         elif command == "edit":
             start_edit_flow(chat_id, telegram)
         elif command == "delete":
