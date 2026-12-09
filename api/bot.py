@@ -158,32 +158,23 @@ def start_add_flow(chat_id, telegram, telegram_user=None):
     telegram.send_message(chat_id, "💳 Выберите способ оплаты:", reply_markup=payment_keyboard())
 
 
-def start_status_update_flow(chat_id, telegram, page_text="", telegram_user=None, chat_type=None):
+def start_status_update_flow(chat_id, telegram, page_text="", chat_type=None):
     in_group = chat_type in ("group", "supergroup")
-    admin_id = (telegram_user or {}).get("id") if in_group else chat_id
-    if not is_admin_chat(admin_id):
-        if in_group:
-            text = "Согласуйте выплату кнопками «Да, согласовать» или «Нет, отказать» под заявкой в группе согласования."
-        else:
-            text = "⛔ Просматривать все записи и менять их статус через /status может только администратор."
+    allowed = is_approval_group(chat_id) if in_group else is_admin_chat(chat_id)
+    if not allowed:
+        text = (
+            "Откройте /status в группе согласования."
+            if in_group
+            else "⛔ В личном чате /status доступна администраторам бота."
+        )
         telegram.send_message(chat_id, text)
         return
     if page_text and not re.fullmatch(r"[1-9][0-9]{0,8}", page_text):
         telegram.send_message(chat_id, "Введите номер страницы, например /status 3.")
         return
-    page = int(page_text or "1")
     if not in_group:
         sheets.clear_state(chat_id)
-        show_status_page(chat_id, telegram, page)
-        return
-
-    try:
-        show_status_page(admin_id, telegram, page)
-    except TelegramError:
-        command = f"/status {page}" if page_text else "/status"
-        telegram.send_message(chat_id, f"Откройте личный чат с ботом, нажмите «Старт» и отправьте {command}.")
-    else:
-        telegram.send_message(chat_id, "📩 Список операций отправлен вам в личный чат с ботом.")
+    show_status_page(chat_id, telegram, int(page_text or "1"), in_group=in_group)
 
 
 def status_record_reference(record):
@@ -191,13 +182,13 @@ def status_record_reference(record):
     return hashlib.sha256(snapshot.encode("utf-8")).hexdigest()[:16]
 
 
-def show_status_page(chat_id, telegram, page, message_id=None):
+def show_status_page(chat_id, telegram, page, message_id=None, in_group=False):
     items, page, page_count, record_count = sheets.expense_rows_page(page, STATUS_PAGE_SIZE)
     if items:
         for item in items:
             item["reference"] = status_record_reference(item["record"])
-        text = f"🔄 Выберите операцию для смены статуса.\nВсего записей: {record_count}\nСтраница {page} из {page_count}"
-        markup = status_records_keyboard(items, page, page_count)
+        text = f"🔄 Все выплаты\nВсего записей: {record_count}\nСтраница {page} из {page_count}"
+        markup = status_records_keyboard(items, page, page_count, in_group=in_group)
     else:
         text = "📭 Нет операций для изменения статуса."
         markup = None
@@ -207,10 +198,10 @@ def show_status_page(chat_id, telegram, page, message_id=None):
         telegram.edit_message_text(chat_id, message_id, text, reply_markup=markup)
 
 
-def handle_status_callback(chat_id, message_id, data, telegram):
+def handle_status_callback(chat_id, message_id, data, telegram, actor_id, can_edit, in_group):
     page_match = re.fullmatch(r"status_page:([1-9][0-9]{0,8})", data)
     if page_match:
-        show_status_page(chat_id, telegram, int(page_match[1]), message_id)
+        show_status_page(chat_id, telegram, int(page_match[1]), message_id, in_group=in_group)
         return
 
     match = re.fullmatch(
@@ -231,11 +222,20 @@ def handle_status_callback(chat_id, message_id, data, telegram):
         return
 
     if action == "row":
+        text = operation_summary(record)
+        markup = back_markup
+        if can_edit:
+            text = "🔄 Выберите новый статус:\n" + text
+            if not in_group:
+                text += f"\n🆔 Chat ID: {record.get('Chat ID')}"
+            markup = status_update_keyboard(page, row_number, reference)
+        elif record.get("Статус", "").strip() == "На рассмотрении":
+            markup = payment_approval_keyboard(row_number, reference, page=page)
         telegram.edit_message_text(
             chat_id,
             message_id,
-            "🔄 Выберите новый статус:\n" + operation_summary(record) + f"\n🆔 Chat ID: {record.get('Chat ID')}",
-            reply_markup=status_update_keyboard(page, row_number, reference),
+            text,
+            reply_markup=markup,
         )
         return
 
@@ -245,12 +245,12 @@ def handle_status_callback(chat_id, message_id, data, telegram):
         return
     status = STATUSES[index]
     ok, updated = sheets.update_expense_fields(
-        row_number, chat_id, {"Статус": status}, allow_any=True, expected_record=record
+        row_number, actor_id, {"Статус": status}, allow_any=True, expected_record=record
     )
     if ok:
-        notify_admin_about_change(telegram, "🔄 Статус оплаты изменен", updated, chat_id, row_number=row_number)
-        notify_owner_about_status_change(telegram, updated, chat_id, row_number=row_number)
-        text = f"✅ Статус обновлен: {status}"
+        notify_admin_about_change(telegram, "🔄 Статус оплаты изменен", updated, actor_id, row_number=row_number)
+        notify_owner_about_status_change(telegram, updated, actor_id, row_number=row_number)
+        text = f"✅ Статус обновлен: {status}\n" + operation_summary(updated)
     else:
         text = stale_text
     telegram.edit_message_text(chat_id, message_id, text, reply_markup=back_markup)
@@ -400,7 +400,7 @@ def send_help(chat_id, telegram):
                 "🗓️ /week - отчет за последние 7 дней",
                 "📆 /month - отчет за текущий месяц",
                 "📜 /history - последние 20 операций",
-                "🔄 /status - изменить статус любой операции (администратор, по 10 записей на странице)",
+                "🔄 /status - все выплаты в группе согласования, по 10 на странице",
                 "✏️ /edit - изменить одну из последних 20 операций",
                 "🗑️ /delete - удалить одну из последних 10 операций",
                 "🗑️ /delete_last - удалить последнюю запись",
@@ -463,38 +463,39 @@ def expense_notification_text(expense, row_number=None):
     return "\n".join(lines)
 
 
-def notify_admin_about_expense(telegram, expense, row_number=None, approval_row_number=None):
+def notify_admin_about_expense(telegram, expense, row_number=None):
     text = expense_notification_text(expense, row_number=row_number)
     approval_markup = None
-    approval_delivery = None
-    if approval_row_number:
-        approval_markup = payment_approval_keyboard(approval_row_number, expense_approval_reference(expense))
-        group_chat_id = approval_group_chat_id()
-        if group_chat_id:
-            try:
-                telegram.send_message(
-                    group_chat_id,
-                    text + "\n\n❓ Согласовать выплату?",
-                    reply_markup=approval_markup,
-                )
-                approval_delivery = "group"
-            except TelegramError as exc:
-                print(f"Approval group notification failed for {group_chat_id}: {exc}", flush=True)
+    if row_number and expense.get("Статус") == "На рассмотрении":
+        approval_markup = payment_approval_keyboard(row_number, expense_approval_reference(expense))
 
-    if approval_delivery == "group":
-        text += "\n\n📣 Запрос на согласование отправлен в группу."
-        approval_markup = None
-    elif approval_markup:
+    delivery = None
+    group_chat_id = approval_group_chat_id()
+    if group_chat_id:
+        group_text = "🆕 Создана новая оплата\n" + operation_summary(expense)
+        if approval_markup:
+            group_text += "\n\n❓ Согласовать выплату?"
+        try:
+            telegram.send_message(group_chat_id, group_text, reply_markup=approval_markup)
+            delivery = "group"
+            approval_markup = None
+            text += "\n\n📣 Выплата опубликована в группе."
+        except TelegramError as exc:
+            print(f"Approval group notification failed for {group_chat_id}: {exc}", flush=True)
+
+    if approval_markup:
         text += "\n\n❓ Согласовать выплату?"
 
     for admin_id in admin_chat_ids():
+        if delivery == "group" and admin_id == group_chat_id:
+            continue
         try:
             telegram.send_message(admin_id, text, reply_markup=approval_markup)
             if approval_markup:
-                approval_delivery = "admin"
+                delivery = "admin"
         except TelegramError as exc:
             print(f"Admin notification failed for {admin_id}: {exc}", flush=True)
-    return approval_delivery
+    return delivery
 
 
 def handle_command(chat_id, command, telegram, telegram_user=None, chat_type=None, argument=""):
@@ -537,7 +538,7 @@ def handle_command(chat_id, command, telegram, telegram_user=None, chat_type=Non
     elif command == "/history":
         telegram.send_message(chat_id, reports.history_text(sheets.all_expenses(), chat_id, include_all=is_admin_chat(chat_id)))
     elif command == "/status":
-        start_status_update_flow(chat_id, telegram, argument, telegram_user=telegram_user, chat_type=chat_type)
+        start_status_update_flow(chat_id, telegram, argument, chat_type=chat_type)
     elif command == "/edit":
         start_edit_flow(chat_id, telegram)
     elif command == "/delete":
@@ -687,16 +688,20 @@ def handle_callback(callback, telegram):
     message_id = message.get("message_id")
     data_value = callback.get("data", "")
     if data_value.startswith(("status_page:", "status_row:", "status_update:")):
-        if chat.get("type") in ("group", "supergroup") or not is_admin_chat(chat_id):
-            telegram.answer_callback_query(callback_id, "Откройте /status в личном чате с ботом как администратор.", show_alert=True)
+        in_group = chat.get("type") in ("group", "supergroup")
+        actor_id = (callback.get("from") or {}).get("id") if in_group else chat_id
+        can_edit = is_admin_chat(actor_id)
+        allowed = is_approval_group(chat_id) if in_group else can_edit
+        if not allowed or (data_value.startswith("status_update:") and not can_edit):
+            telegram.answer_callback_query(callback_id, "Это действие недоступно.", show_alert=True)
             return
         telegram.answer_callback_query(callback_id)
-        handle_status_callback(chat_id, message_id, data_value, telegram)
+        handle_status_callback(chat_id, message_id, data_value, telegram, actor_id, can_edit, in_group)
         return
     telegram.answer_callback_query(callback_id)
 
     if data_value == "cmd:status":
-        start_status_update_flow(chat_id, telegram, telegram_user=callback.get("from"), chat_type=chat.get("type"))
+        start_status_update_flow(chat_id, telegram, chat_type=chat.get("type"))
         return
 
     current = sheets.get_state(chat_id)
@@ -934,17 +939,27 @@ def handle_callback(callback, telegram):
         if not is_admin_chat(actor_chat_id) and not approval_in_group:
             telegram.edit_message_text(chat_id, message_id, "⛔ Согласование доступно только в назначенной группе.")
             return
-        approval_parts = data_value.split(":", 2)
-        if len(approval_parts) != 3 or not approval_parts[1].isdigit():
+        approval = re.fullmatch(
+            r"(payment_approve|payment_reject):([1-9][0-9]{0,8}):([a-f0-9]{12,16})(?::([1-9][0-9]{0,8}))?",
+            data_value,
+        )
+        if not approval:
             telegram.edit_message_text(chat_id, message_id, "⚠️ Некорректный запрос согласования.")
             return
-        action, row_number, expected_reference = approval_parts
+        action, row_number, expected_reference, page = approval.groups()
+        if page and not approval_in_group:
+            telegram.edit_message_text(chat_id, message_id, "⛔ Откройте список выплат в группе согласования.")
+            return
+        back_markup = inline_keyboard([[status_page_button(int(page))]]) if page else None
         record = sheets.get_expense_row(row_number)
         if not record:
-            telegram.edit_message_text(chat_id, message_id, "⚠️ Выплата не найдена или удалена.")
+            telegram.edit_message_text(chat_id, message_id, "⚠️ Выплата не найдена или удалена.", reply_markup=back_markup)
             return
-        if expense_approval_reference(record) != expected_reference:
-            telegram.edit_message_text(chat_id, message_id, "⚠️ Запрос устарел: строка платежа была изменена или перемещена.")
+        reference = status_record_reference(record) if page else expense_approval_reference(record)
+        if reference != expected_reference:
+            telegram.edit_message_text(
+                chat_id, message_id, "⚠️ Запрос устарел: строка платежа была изменена или перемещена.", reply_markup=back_markup
+            )
             return
         current_status = str(record.get("Статус", "")).strip()
         if current_status != "На рассмотрении":
@@ -952,6 +967,7 @@ def handle_callback(callback, telegram):
                 chat_id,
                 message_id,
                 f"ℹ️ Выплата уже обработана. Текущий статус: {current_status or 'без статуса'}.",
+                reply_markup=back_markup,
             )
             return
         approved = action == "payment_approve"
@@ -961,15 +977,17 @@ def handle_callback(callback, telegram):
             actor_chat_id,
             {"Статус": status},
             allow_any=True,
+            expected_record=record,
         )
         if not ok:
-            telegram.edit_message_text(chat_id, message_id, "⚠️ Не удалось сохранить решение.")
+            telegram.edit_message_text(chat_id, message_id, "⚠️ Не удалось сохранить решение.", reply_markup=back_markup)
             return
         decision = "👍 Выплата согласована в оплату" if approved else "❌ В выплате отказано"
         telegram.edit_message_text(
             chat_id,
             message_id,
             decision + f"\n👤 Решение: {telegram_user_label(actor)}\n" + operation_summary(updated),
+            reply_markup=back_markup,
         )
         notify_admin_about_change(
             telegram,
@@ -998,20 +1016,15 @@ def handle_callback(callback, telegram):
         else:
             sheets.clear_state(chat_id)
         needs_approval = expense.get("Статус") == "На рассмотрении"
-        approval_delivery = notify_admin_about_expense(
-            telegram,
-            expense,
-            row_number=row_number,
-            approval_row_number=row_number if needs_approval else None,
-        )
-        if approval_delivery == "group":
-            saved_text = "⏳ Запись сохранена. Заявка отправлена в группу согласования."
-        elif approval_delivery == "admin":
+        delivery = notify_admin_about_expense(telegram, expense, row_number=row_number)
+        if delivery == "group":
+            saved_text = "✅ Запись сохранена и опубликована в группе."
+        elif delivery == "admin":
             saved_text = "⏳ Запись сохранена. Заявка отправлена администраторам в личные сообщения."
         elif needs_approval:
             saved_text = "⚠️ Запись сохранена, но отправить заявку на согласование не удалось."
         else:
-            saved_text = "✅ Запись сохранена в лист Expenses."
+            saved_text = "⚠️ Запись сохранена, но отправить её в группу не удалось."
         telegram.edit_message_text(chat_id, message_id, saved_text, reply_markup=saved_keyboard())
         return
 

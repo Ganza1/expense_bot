@@ -81,7 +81,7 @@ def status_keyboard(prefix="status"):
     return inline_keyboard(rows)
 
 
-def status_records_keyboard(items, page, page_count):
+def status_records_keyboard(items, page, page_count, in_group=False):
     rows = []
     for item in items:
         record = item["record"]
@@ -90,8 +90,9 @@ def status_records_keyboard(items, page, page_count):
         currency = record.get("Валюта", "") or record.get("Криптовалюта", "") or "RUB"
         description = record.get("Описание", "")
         status = record.get("Статус", "") or "без статуса"
-        owner = record.get("Chat ID", "")
-        label = f"{STATUS_EMOJI.get(status, '▫️')} {date_time} | {amount} {currency} | {description} | {owner}"
+        label = f"{STATUS_EMOJI.get(status, '▫️')} {date_time} | {amount} {currency} | {description}"
+        if not in_group and record.get("Chat ID"):
+            label += f" | {record['Chat ID']}"
         if len(label) > 60:
             label = label[:57] + "..."
         rows.append([button(label, f"status_row:{page}:{item['row_number']}:{item['reference']}")])
@@ -106,7 +107,8 @@ def status_records_keyboard(items, page, page_count):
         navigation.append(button(f"{page_count} ⏭", f"status_page:{page_count}"))
     if navigation:
         rows.append(navigation)
-    rows.append([button("❌ Отмена", "flow:cancel")])
+    if not in_group:
+        rows.append([button("❌ Отмена", "flow:cancel")])
     return inline_keyboard(rows)
 
 
@@ -209,10 +211,14 @@ def delete_approval_keyboard(requester_chat_id, row_number):
     )
 
 
-def payment_approval_keyboard(row_number, approval_reference):
-    return inline_keyboard(
-        [
-            [button("✅ Да, согласовать", f"payment_approve:{row_number}:{approval_reference}")],
-            [button("❌ Нет, отказать", f"payment_reject:{row_number}:{approval_reference}")],
-        ]
-    )
+def payment_approval_keyboard(row_number, approval_reference, page=None):
+    target = f"{row_number}:{approval_reference}"
+    if page is not None:
+        target += f":{page}"
+    rows = [
+        [button("✅ Да, согласовать", f"payment_approve:{target}")],
+        [button("❌ Нет, отказать", f"payment_reject:{target}")],
+    ]
+    if page is not None:
+        rows.append([status_page_button(page)])
+    return inline_keyboard(rows)
